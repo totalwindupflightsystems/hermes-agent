@@ -2554,15 +2554,30 @@ def terminal_tool(
                                     # treat it as nothing to scan.
                                     return None
                                 return data.decode("utf-8", errors="replace")
+                        # Oversized or non-regular local file (e.g. state.db):
+                        # do NOT fall through to the shell read below — on a
+                        # local backend that would `cat` the whole file into
+                        # memory (state.db is 6.7 GB; this froze the gateway).
+                        # Mirror the 1 MiB bound used by the local branch and
+                        # lifecycle_guard._read_referenced_script.
+                        return None
                 except Exception:
                     pass
-                # Remote / sandboxed backend: read via the environment's shell.
+                # Remote / sandboxed backend: read via the environment's shell,
+                # BOUNDED — a full `cat` of a large file is captured in memory
+                # (state.db was 6.7 GB and froze the gateway). Read at most
+                # 1 MiB + 1 byte; anything longer is not a script worth scanning.
                 try:
-                    result = env.execute(f"cat {shlex.quote(script_path)}")
+                    result = env.execute(
+                        f"head -c {1024 * 1024 + 1} {shlex.quote(script_path)}"
+                    )
                     if result.get("returncode", -1) == 0:
                         output = result.get("output", "")
+                        if len(output) > 1024 * 1024:
+                            # Oversized: same bound as the local branch.
+                            return None
                         if output and "\x00" in output:
-                            # Binary content from a remote `cat`: skip for the
+                            # Binary content from a remote read: skip for the
                             # same reason as the local branch above (#77703).
                             return None
                         return output

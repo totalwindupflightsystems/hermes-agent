@@ -329,7 +329,18 @@ def _contains_unsafe_gateway_action(
         script_text, unsafe = _read_referenced_script(script_path)
         if unsafe:
             return True
-        if script_text is None and read_remote_script is not None:
+        if (
+            script_text is None
+            and read_remote_script is not None
+            # Only fall back to the remote reader when the path is genuinely
+            # absent locally. When the local file EXISTS but was skipped
+            # (binary / oversized / unreadable), the remote callback would
+            # re-read the same file through the shell — on a local backend
+            # that is a second full `cat` of e.g. a 6.7 GB state.db, which
+            # froze the gateway (#79695 regression). Existing local file
+            # means "already decided nothing to scan"; do not re-read it.
+            and not resolved.exists()
+        ):
             # Local path missing; try the remote backend if one is available.
             script_text = read_remote_script(str(script_path))
         if not script_text:
