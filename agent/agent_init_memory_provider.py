@@ -146,8 +146,40 @@ def _memory_provider_init_kwargs(agent, platform) -> dict[str, Any]:
         _val = getattr(agent, f"_{_ident}")
         if _val:
             kwargs[_ident] = _val
+    # Memory-fabric session identity seam (MFP-019/020): the fail-closed fabric
+    # plugin grades ``session_tags`` at provider.initialize. Relay the SAME
+    # gateway identity this session was born with — grade=verified only when
+    # the gateway actually supplied chat+thread; nothing is minted, so a
+    # session without complete channel identity gets NO session_tags and stays
+    # UNSCOPED by design (identity is never inferred from the session id).
+    _tag_chat = kwargs.get("chat_id")
+    _tag_thread = kwargs.get("thread_id")
+    if _tag_chat and _tag_thread:
+        kwargs["session_tags"] = {
+            "grade": "verified",
+            "chat_id": str(_tag_chat),
+            "thread_id": str(_tag_thread),
+        }
     if agent.session_cwd:
         kwargs["cwd"] = agent.session_cwd
+    # A cwd that is a git work tree contributes its declared project name
+    # (repo root basename; the home dir itself never declares one).
+    _cwd = kwargs.get("cwd")
+    if _cwd and kwargs.get("session_tags"):
+        with suppress(Exception):
+            import subprocess as _subprocess
+
+            _root = _subprocess.run(
+                ["git", "-C", str(_cwd), "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True, timeout=3,
+            ).stdout.strip()
+            if _root:
+                import os as _os
+
+                _root_abs = _os.path.abspath(_root)
+                _home = _os.path.expanduser("~")
+                if _root_abs != _home:
+                    kwargs["session_tags"]["project"] = _os.path.basename(_root_abs)
     # Profile identity for per-profile provider scoping
     with suppress(Exception):
         from hermes_cli.profiles import get_active_profile_name
