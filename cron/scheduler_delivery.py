@@ -452,12 +452,24 @@ def _home_env_lookup(env_var: str, suffix: str = "", *, strip: bool = False) -> 
     job-owning profile's secret scope (run_one_job sets it), so this resolves the OWNING profile's
     value, not the host environ. ``os.getenv`` only if the scope module is missing."""
     try:
-        from agent.secret_scope import get_secret
+        from agent.secret_scope import UnscopedSecretError, get_secret
     except Exception:
         get_secret = None  # type: ignore
 
     def read(name: str) -> str:
-        value = (get_secret(name, "") or "") if get_secret is not None else os.getenv(name, "")
+        try:
+            value = (get_secret(name, "") or "") if get_secret is not None else os.getenv(name, "")
+        except UnscopedSecretError:
+            # Multiplexing is active but no profile secret scope is bound — the cron
+            # receipt-recovery tail resolves deliveries outside any fire scope. Fail-closed
+            # must not wedge those tails into an infinite defer loop: degrade exactly like
+            # "unset" (the same answer a scoped profile without this var returns). Never fall
+            # through to os.environ — that is the cross-profile leak the raise exists to
+            # prevent; recovery fires keep their real delivery via the scoped fire path.
+            logger.debug(
+                "unscoped secret read for %s degraded to unset (multiplex fail-closed, "
+                "no profile scope bound)", name)
+            return ""
         return value.strip() if strip else value
 
     value = read(env_var + suffix)
