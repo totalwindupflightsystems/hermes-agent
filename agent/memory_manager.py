@@ -57,6 +57,45 @@ _PROBE_INTERVAL_S = 60.0
 # each, so admission (probes too) stops here and a backend that stays wedged pins a bounded number.
 _MAX_INFLIGHT_CALLS = 16
 
+# BT-094: ONE background sync executor per PROCESS. The gateway rebuilds CLI agents every few
+# minutes, and every rebuild used to lazily create a fresh single-worker executor; after
+# shutdown_all() the old worker thread lingered while its FIFO tail drained (a provider call can
+# take ~30s under the stuck-call gate) and lingered forever when a call never returned — Python
+# cannot stop a thread. 15 orphaned "mem-sync_0" threads were alive in a 46h gateway. Managers now
+# share one executor, so manager recreation no longer creates or abandons one: worker count tracks
+# peak concurrent background calls (bounded by the gate's inflight cap), not manager lifecycles.
+# Sharing is safe because DaemonThreadPoolExecutor.submit runs every task in its submitter's
+# copied contextvars, and each manager's _shutting_down flag still rejects its own late submissions.
+_SHARED_SYNC_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_SHARED_SYNC_EXECUTOR_LOCK = threading.Lock()
+
+
+def _shared_sync_executor() -> Optional[ThreadPoolExecutor]:
+    """The process-wide mem-sync executor (created lazily; None only on resource failure)."""
+    global _SHARED_SYNC_EXECUTOR
+    executor = _SHARED_SYNC_EXECUTOR
+    if executor is None:
+        with _SHARED_SYNC_EXECUTOR_LOCK:
+            if _SHARED_SYNC_EXECUTOR is None:
+                try:
+                    # Daemon workers: a wedged provider must never block interpreter exit. One
+                    # worker per concurrently admitted background call (the gate's inflight cap),
+                    # so the gate's concurrency semantics are preserved exactly.
+                    from tools.daemon_pool import DaemonThreadPoolExecutor
+                    _SHARED_SYNC_EXECUTOR = DaemonThreadPoolExecutor(
+                        max_workers=_MAX_INFLIGHT_CALLS, thread_name_prefix="mem-sync")
+                except Exception as e:  # pragma: no cover - resource exhaustion
+                    logger.warning("Failed to create memory sync executor: %s", e)
+            executor = _SHARED_SYNC_EXECUTOR
+    return executor
+
+
+def mem_sync_thread_count() -> int:
+    """Live mem-sync worker thread count (BT-094 metric). One at idle; during a provider outage
+    bounded by the stuck-call inflight cap instead of growing with every agent rebuild."""
+    return sum(1 for t in threading.enumerate()
+               if t.is_alive() and t.name.startswith("mem-sync"))
+
 
 # -- Signature introspection (providers are duck-typed; call shapes vary) -----
 
@@ -248,9 +287,9 @@ class MemoryManager:
         self._external_prefetch_timeout = timeout
         # Captured at build time, inside the profile scope the agent is built for.
         self._home_key = hermes_home_key()
-        # Single-worker background executor for end-of-turn sync/prefetch, created lazily so
-        # the builtin-only path spawns no threads; one worker serializes a provider's writes.
-        self._sync_executor: Optional[ThreadPoolExecutor] = None
+        # BT-094: the single-worker-per-manager background executor is gone; all managers share
+        # one process-wide executor (see _shared_sync_executor). This lock still serializes
+        # submission/tracking/shutdown decisions per manager.
         self._sync_executor_lock = threading.Lock()
         # Futures by durability class ("write" / "prefetch") so shutdown can drain FIFO
         # within a bound, then report exactly what it abandoned.
@@ -519,21 +558,11 @@ class MemoryManager:
         )
 
     def _submit_background(self, fn, *, kind: str = "write") -> None:
-        """Queue ``fn`` on the serialized worker (created lazily; None once shutting down) and track its
+        """Queue ``fn`` on the process-wide serialized sync executor (BT-094) and track its
         durability class. Runs under the caller's contextvars (``ctx_bound``). If the executor is
         unavailable outside shutdown, run inline — the historical fail-safe."""
         fn = ctx_bound(in_owner_home(self._bound_scope, fn))
-        executor = None if self._shutting_down else self._sync_executor
-        if executor is None and not self._shutting_down:
-            with self._sync_executor_lock:
-                if self._sync_executor is None and not self._shutting_down:
-                    try:
-                        # Daemon workers: a wedged provider must never block interpreter exit.
-                        from tools.daemon_pool import DaemonThreadPoolExecutor
-                        self._sync_executor = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="mem-sync")
-                    except Exception as e:  # pragma: no cover - resource exhaustion
-                        logger.warning("Failed to create memory sync executor: %s", e)
-                executor = self._sync_executor
+        executor = None if self._shutting_down else _shared_sync_executor()
         future = None
         try:
             # Submit+track atomically with the shutdown snapshot. The callback is attached
@@ -594,8 +623,8 @@ class MemoryManager:
 
     def flush_pending(self, timeout: Optional[float] = None) -> bool:
         """Block until queued sync/prefetch work has drained (False on timeout).
-        With a single worker, a sentinel task completing proves every earlier task ran."""
-        executor = self._sync_executor
+        A sentinel task completing proves every earlier task ran (FIFO on the shared worker)."""
+        executor = _shared_sync_executor()
         if executor is None:
             return True
         try:
@@ -926,23 +955,24 @@ class MemoryManager:
             return dict(self._shutdown_drain_state)
 
     def _drain_sync_executor(self) -> None:
-        """Give queued FIFO work a bounded chance, then abandon explicitly."""
+        """Give this manager's queued FIFO work a bounded chance, then abandon it explicitly.
+        BT-094: the executor itself is process-wide and stays alive for the next manager — only
+        this manager's tracked futures are drained, so recreation never leaks an executor."""
         with self._sync_executor_lock:
             self._shutting_down = True
-            executor = self._sync_executor
-            self._sync_executor = None
             tracked = dict(self._background_futures)
             self._shutdown_drain_state = {
-                "status": "draining" if executor is not None else "drained",
+                "status": "draining" if tracked else "drained",
                 "abandoned_writes": 0, "abandoned_prefetches": 0,
                 "active_tasks": sum(not future.done() for future in tracked),
+                "mem_sync_threads": mem_sync_thread_count(),
             }
-        if executor is None:
+        if not tracked:
             return
 
-        # shutdown(wait=False) closes submission without touching the FIFO; waiting on the
-        # tracked futures lets the worker run every queued task in order up to the deadline.
-        executor.shutdown(wait=False, cancel_futures=False)
+        # Waiting on the tracked futures lets the shared workers run every queued task in order
+        # up to the deadline; the executor itself is NOT shut down (other managers keep using it,
+        # and its daemon workers never block interpreter exit).
         _, pending = wait(tuple(tracked), timeout=_SYNC_DRAIN_TIMEOUT_S)
         cancelled = [tracked[future] for future in pending if future.cancel()]
         active_tasks = len(pending) - len(cancelled)
@@ -952,6 +982,7 @@ class MemoryManager:
             self._shutdown_drain_state.update(
                 status="timed_out" if pending else "drained", abandoned_writes=abandoned_writes,
                 abandoned_prefetches=abandoned_prefetches, active_tasks=active_tasks,
+                mem_sync_threads=mem_sync_thread_count(),
             )
         if not pending:
             return

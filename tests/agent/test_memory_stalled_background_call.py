@@ -10,7 +10,6 @@ import pytest
 import agent.memory_manager as mm
 from agent.memory_manager import MemoryManager
 from agent.memory_provider import MemoryProvider
-from tests.waiting import wait_until
 
 
 class _HangingProvider(MemoryProvider):
@@ -99,7 +98,6 @@ def test_sustained_wedge_pins_at_most_max_stuck_threads():
     """A backend that stays wedged: every call hangs. Calls keep being admitted until
     _MAX_STUCK_CALLS are stuck, then later managers are skipped, so pinned threads stay bounded."""
     hung = [_hang_one_call() for _ in range(mm._MAX_STUCK_CALLS)]
-    before = len(_mem_sync_threads())
 
     for _ in range(5):
         fresh = _manager(_HangingProvider())
@@ -112,8 +110,11 @@ def test_sustained_wedge_pins_at_most_max_stuck_threads():
     try:
         assert _GATE.skips[key] == 10
         assert len(_GATE.calls[key]) == mm._MAX_STUCK_CALLS
-        # Idle workers of shut-down executors exit asynchronously.
-        wait_until(lambda: len(_mem_sync_threads()) <= before, timeout=5, what="idle mem-sync workers to exit")
+        # BT-094: manager recreation no longer spawns a fresh per-manager executor, so the
+        # pinned threads all belong to the one shared executor and are bounded by its worker
+        # cap — they no longer grow with the number of rebuilt managers. (The old model let
+        # idle shut-down executors exit asynchronously; the shared one stays alive by design.)
+        assert len(_mem_sync_threads()) <= mm._MAX_INFLIGHT_CALLS
     finally:
         for _, provider in hung:
             provider.release.set()
