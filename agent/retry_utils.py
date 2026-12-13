@@ -27,6 +27,27 @@ _ZAI_CODING_OVERLOAD_LONG_BACKOFF = (30.0, 60.0, 90.0, 120.0)
 _ZAI_CODING_OVERLOAD_SHORT_ATTEMPTS = 3
 
 
+def provider_reset_remaining(error_context: Any, *, now: Optional[float] = None) -> Optional[float]:
+    """Seconds until a provider-declared ``reset_at``, or None when absent/expired/invalid."""
+    if not isinstance(error_context, dict):
+        return None
+    reset_at = error_context.get("reset_at")
+    if isinstance(reset_at, bool) or not isinstance(reset_at, (int, float)):
+        return None
+    remaining = float(reset_at) - (time.time() if now is None else now)
+    return remaining if remaining > 0 else None
+
+
+def reset_outlasts_retry_cap(error_context: Any, *, now: Optional[float] = None) -> bool:
+    """True when a provider reset is longer than the retry loop's maximum wait.
+
+    The loop caps a wait at ``RETRY_AFTER_CAP_S``; retrying after that cap would hit the provider
+    before a longer reset has elapsed. Shorter waits are safe to honor normally.
+    """
+    remaining = provider_reset_remaining(error_context, now=now)
+    return remaining is not None and remaining > RETRY_AFTER_CAP_S
+
+
 def parse_retry_after_seconds(value_or_headers: Any) -> Optional[float]:
     """Parse a ``Retry-After`` value (numeric / HTTP-date) or a headers mapping (both casings tried) into
     seconds, clamped at 0.0; None when absent / unparseable."""
@@ -105,9 +126,9 @@ def _resets_in_seconds(m: re.Match[str]) -> Optional[float]:
 
 
 def _resets_at_seconds(m: re.Match[str]) -> Optional[float]:
-    """Seconds until the instant a "resets at ..." names. A bare clock time is its next occurrence
-    (UTC when the text says so, else this host's local time); one with no am/pm or minutes is a bare
-    number ("resets at 5 requests") and not a time."""
+    """Seconds until the instant a "resets at ..." names. A full ISO timestamp with no offset is UTC;
+    a bare clock time is its next occurrence (UTC when the text says so, else this host's local time);
+    one with no am/pm or minutes is a bare number ("resets at 5 requests") and not a time."""
     iso, hour, minute, meridiem, utc = m.groups()
     now = datetime.now(UTC)
     if iso:
@@ -115,7 +136,7 @@ def _resets_at_seconds(m: re.Match[str]) -> Optional[float]:
             when = datetime.fromisoformat(iso.upper().replace(" ", "T"))
         except ValueError:
             return None
-        when = when if when.tzinfo else when.astimezone()
+        when = when if when.tzinfo else when.replace(tzinfo=UTC)
         return max(0.0, (when - now).total_seconds())
     if minute is None and meridiem is None:
         return None

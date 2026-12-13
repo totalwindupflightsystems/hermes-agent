@@ -19,7 +19,7 @@ from agent.credential_pool_errors import (
     COOLDOWN_KIND_ENTITLEMENT, COOLDOWN_KIND_TRANSIENT, COOLDOWN_KIND_WINDOW, COOLDOWN_KINDS, bench_fields,
 )
 from agent.credential_pool_timestamps import _parse_absolute_timestamp
-from agent.retry_utils import LIVE_RETRY_WAIT_CAP_S
+from agent.retry_utils import LIVE_RETRY_WAIT_CAP_S, RETRY_AFTER_CAP_S
 
 if TYPE_CHECKING:
     from agent.credential_pool import PooledCredential
@@ -65,11 +65,24 @@ def usage_allowance_spent(error_context: Optional[dict[str, Any]]) -> bool:
 
 
 def first_429_rotates(error_context: Optional[dict[str, Any]], pool: Any, failed: Any, model: Optional[str]) -> bool:
-    """Rotate on the first 429 instead of retrying the same credential: the allowance is spent, or the
-    provider's reset outlasts a live wait AND an idle sibling can take over. A sole credential keeps its
-    one retry for the long wait: benching it first would leave the next selection with nothing (#147070)."""
-    return usage_allowance_spent(error_context) or (
-        _reset_outlasts_live_wait(error_context) and _idle_sibling(pool, failed, model))
+    """Rotate/bench on the first 429 instead of burning a short same-key retry.
+
+    True when the key's whole allowance is spent, an idle sibling can take over a reset that
+    outlasts a live wait, or a sole/idle-less credential's reset outlasts the retry loop's cap.
+    Short throttles keep the normal retry-once ladder.
+    """
+    if usage_allowance_spent(error_context):
+        return True
+    if _idle_sibling(pool, failed, model):
+        return _reset_outlasts_live_wait(error_context)
+    return _reset_outlasts_retry_cap(error_context)
+
+
+def _reset_outlasts_retry_cap(error_context: Optional[dict[str, Any]]) -> bool:
+    """The provider reset is longer than the retry loop's maximum wait, so a capped wait would
+    hit the provider before the reset elapsed. Shorter waits are safe to honor normally."""
+    reset_at = _parse_absolute_timestamp((error_context or {}).get("reset_at"))
+    return reset_at is not None and reset_at - time.time() > RETRY_AFTER_CAP_S
 
 
 def _idle_sibling(pool: Any, failed: Any, model: Optional[str]) -> bool:

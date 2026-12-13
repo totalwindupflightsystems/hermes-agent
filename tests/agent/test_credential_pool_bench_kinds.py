@@ -79,6 +79,14 @@ _PAYLOADS = [
      None, 33.5),
     ("usage limit resets at an instant", "window", 429,
      lambda: {"error": {"message": f"Usage limit reached. Your limit resets at {_iso_in(3 * 3600)}"}}, None, 3 * 3600),
+    ("z.ai weekly plan window, space-separated reset instant", "window", 429,
+     lambda: {"error": {"code": "1310", "message":
+              f"Weekly/Monthly Limit Exhausted. Your limit will reset at {(datetime.now(UTC) + timedelta(hours=7)):%Y-%m-%d %H:%M:%S}"}},
+     None, 7 * 3600),
+    ("commandcode weekly plan window, ISO reset instant", "window", 429,
+     lambda: {"error": {"message":
+              f"You've reached your weekly usage limit for your plan. Your limit resets at {_iso_in(5 * 86400)}. Please wait until then."}},
+     None, 5 * 86400),
     ("retry-after header (control)", "window", 429,
      {"error": {"message": "Rate limit exceeded"}}, {"retry-after": "120"}, 120),
     ("openai insufficient_quota, no time", "quota", 429,

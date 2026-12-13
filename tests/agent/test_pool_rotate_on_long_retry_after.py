@@ -16,7 +16,7 @@ import httpx
 import pytest
 
 from agent.agent_runtime_helpers import extract_api_error_context, recover_with_credential_pool
-from agent.credential_pool import CredentialPool, PooledCredential
+from agent.credential_pool import CredentialPool, PooledCredential, model_cooldown_until
 from agent.error_classifier import classify_api_error
 from agent.turn_recovery import recover_after_classification
 from agent.turn_retry_state import TurnRetryState
@@ -87,15 +87,22 @@ def test_first_429_rotates_only_when_the_provider_reset_outlasts_a_live_wait(err
         (True, "acct2") if rotates_now else (False, "acct1"))
 
 
-def test_a_sole_credential_stays_selectable_after_a_long_retry_after():
-    """With nothing to rotate to, a long reset keeps the retry-once ladder: the only credential is not
-    benched, so the next selection still hands it back."""
+def test_a_sole_credential_is_benched_until_a_long_reset(monkeypatch):
+    """A sole credential with a provider-declared long reset is benched for that model, not retried;
+    it becomes selectable again after the reset instant."""
     pool = CredentialPool(provider="anthropic", entries=[_entry("acct1", 0)])
-    agent, error = _Agent(pool), _429(retry_after=600)
+    agent, error = _Agent(pool), _429(retry_after=900)
 
     recover_after_classification(
         agent, error, classify_api_error(error, provider=agent.provider, model=agent.model), TurnRetryState(),
         status_code=429, error_context=extract_api_error_context(error), messages=[], api_messages=[],
     )
 
-    assert getattr(pool.select(model=agent.model), "id", None) == "acct1"
+    entry = pool.entries()[0]
+    assert model_cooldown_until(entry, agent.model) - time.time() == pytest.approx(900, abs=2)
+    assert pool.select(model=agent.model) is None
+
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: real_time() + 901)
+    selected = pool.select(model=agent.model)
+    assert selected is not None and selected.id == "acct1"

@@ -2,6 +2,7 @@
 outages only, visible on every surface, interrupt cancels."""
 from types import SimpleNamespace
 from unittest.mock import patch
+import time
 
 import pytest
 
@@ -70,7 +71,7 @@ class _Agent:
         return lambda *args, **kwargs: None
 
 
-def _settle(agent, err, retry=None):
+def _settle(agent, err, retry=None, *, is_rate_limited=False, retry_count=3, error_context=None):
     retry = retry or TurnRetryState(primary_recovery_attempted=True)
     classified = classify_api_error(err, provider=agent.provider)
     with patch("agent.conversation_loop._credential_refresh_profile", lambda a: None), \
@@ -80,11 +81,12 @@ def _settle(agent, err, retry=None):
             patch("agent.turn_api_error.nonretryable_client_error_result", lambda *a, **k: {"failed": True, "nonretryable": True}):
         return settle_unrecovered_error(
             agent, api_error=err, classified=classified, _retry=retry, status_code=err.status_code,
-            error_msg=str(err).lower(), is_context_length_error=False, is_rate_limited=False,
+            error_msg=str(err).lower(), is_context_length_error=False, is_rate_limited=is_rate_limited,
             _is_zai_coding_overload=False, _provider=agent.provider, _base="http://x", _model="m",
             messages=[], api_messages=[], api_kwargs=None, active_system_prompt=None,
-            conversation_history=None, approx_tokens=0, retry_count=3, max_retries=3,
+            conversation_history=None, approx_tokens=0, retry_count=retry_count, max_retries=3,
             compression_attempts=0, api_call_count=1,
+            error_context=classified.error_context if error_context is None else error_context,
         ), retry
 
 
@@ -157,3 +159,28 @@ def test_interrupt_during_ladder_wait_returns_interrupted_result():
     verdict, retry = _settle(agent, _Err(503, "down"))
     assert verdict.action == "return" and verdict.result["interrupted"] is True
     assert retry.auto_recovery_cycles_used == 1
+
+
+def test_long_provider_reset_skips_retry_ladder():
+    """A provider-declared reset beyond the retry cap benches the route instead of retrying it."""
+    agent = _Agent()
+    verdict, retry = _settle(
+        agent, _Err(429, "rate limited"), is_rate_limited=True, retry_count=0,
+        error_context={"reset_at": time.time() + 7 * 3600},
+    )
+    assert verdict.action == "return"
+    assert verdict.retry_count == 3
+    assert retry.auto_recovery_cycles_used == 0
+    assert agent.waits == []
+
+
+def test_long_provider_reset_still_engages_fallback_first():
+    """The circuit breaker must not block a healthy fallback route."""
+    agent = _Agent(fallback_left=True)
+    verdict, retry = _settle(
+        agent, _Err(429, "rate limited"), is_rate_limited=True, retry_count=0,
+        error_context={"reset_at": time.time() + 7 * 3600},
+    )
+    assert verdict.action == "break"
+    assert agent.activated == [True]
+    assert retry.auto_recovery_cycles_used == 0
