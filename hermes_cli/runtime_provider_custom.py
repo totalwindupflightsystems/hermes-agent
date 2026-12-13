@@ -568,6 +568,98 @@ def routed_custom_identity(base_url: Optional[str], model: Optional[str],
             or (url and _find_custom_identity(on_url, config, held)) or None)
 
 
+def declared_provider_models(provider: Any, base_url: Any = None, model: Any = None,
+                             *, config: Optional[dict[str, Any]] = None) -> Optional[list[str]]:
+    """The declared model catalogue a session route's endpoint exposes, read ONLY from
+    ``providers:`` entries in configuration (pure, cached loader — the same read every turn already
+    makes: no network call, so the resume path may call it inline), or ``None`` when nothing on the
+    route's endpoint declares any model list (the pair is then UNVALIDATED and must be kept — a
+    missing declaration is never evidence of a dead pair).
+
+    The identity resolves the way every session route does: ``custom:<name>`` names the
+    ``providers:`` entry ``<name>``; bare ``custom`` (the billing class named endpoints report) is
+    resolved from its endpoint/model via :func:`routed_custom_identity`; anything else is the
+    ``providers:`` key itself (case-normalized).
+
+    The catalogue is the UNION of the declared lists of every entry that shares the route's
+    endpoint URL, not just the resolved entry's own list: ``providers.<key>.models`` entries are
+    curated per-account subsets of one upstream API (deepseek-foreman and deepseek-payg both point
+    at api.deepseek.com; only payg lists ``deepseek-v4-flash``, which 900+ sessions served on
+    through the foreman account). Model-not-found is a property of the ENDPOINT's catalogue, not of
+    the key, so what any same-URL entry declares, the endpoint declares. Configuration also declares
+    exact routes outside any models list — ``model.fallback_providers`` hops and the default pick —
+    and a pair the configuration itself dispatches is routable by definition.
+    """
+    providers = config.get("providers") if isinstance(config, dict) else None
+    if providers is None:
+        try:
+            loaded = _rp().load_config()
+        except Exception:
+            logger.debug("declared-model lookup: config unavailable", exc_info=True)
+            return None
+        providers = loaded.get("providers") if isinstance(loaded, dict) else None
+    if not isinstance(providers, dict):
+        providers = {}
+    name = _clean(provider)
+    if not name:
+        return None
+    if name.lower().startswith("custom:"):
+        key: Optional[str] = name.split(":", 1)[1].strip() or None
+    elif name.lower() == "custom":
+        identity = routed_custom_identity(base_url, model, config=config)
+        if isinstance(identity, str) and identity.lower().startswith("custom:"):
+            key = identity.split(":", 1)[1].strip() or None
+        else:
+            key = _clean(identity) or None
+    else:
+        key = name
+    if not key:
+        return None
+    entry = providers.get(key)
+    if not isinstance(entry, dict):
+        norm = _normalize_custom_provider_name(key)
+        entry = next((v for k, v in providers.items()
+                      if isinstance(k, str) and _normalize_custom_provider_name(k) == norm), None)
+    url = (_route_key(_entry_url(entry)) if isinstance(entry, dict) else "") or _route_key(base_url)
+    models: list[str] = []
+    if isinstance(entry, dict):
+        for candidate in (entry, *(v for v in providers.values() if isinstance(v, dict))):
+            if not isinstance(candidate.get("models"), list) or not candidate["models"]:
+                continue
+            candidate_url = _route_key(_entry_url(candidate))
+            if candidate is not entry and (not url or not candidate_url or candidate_url != url):
+                continue  # a different endpoint's catalogue says nothing about this one
+            for item in candidate["models"]:
+                if isinstance(item, str) and item not in models:
+                    models.append(item)
+
+    # Configuration ALSO declares exact routes outside any models list: the fallback chain's hops
+    # (``model.fallback_providers``) and the default pick (``model.provider``/``model.default``).
+    # A pair the configuration itself dispatches is declared routable by definition, models list or
+    # not — chain hops routinely name ids the curated per-account lists omit.
+    def _norm(value: Any) -> str:
+        text = _clean(value)
+        if text.lower().startswith("custom:"):
+            text = text.split(":", 1)[1]
+        return text.strip().lower()
+
+    route_cfg = config.get("model") if isinstance(config, dict) else None
+    want = _norm(key)
+    if isinstance(route_cfg, dict):
+        hops = route_cfg.get("fallback_providers")
+        if isinstance(hops, list):
+            for hop in hops:
+                if isinstance(hop, dict) and _norm(hop.get("provider")) == want:
+                    hop_model = _clean(hop.get("model"))
+                    if hop_model and hop_model not in models:
+                        models.append(hop_model)
+        if _norm(route_cfg.get("provider")) == want:
+            default_model = _clean(route_cfg.get("default"))
+            if default_model and default_model not in models:
+                models.append(default_model)
+    return models or None
+
+
 def _endpoint_identity(base_url: str) -> Optional[str]:
     """The menu identity that owns ``base_url``: a configured entry, else the managed server."""
     identity = find_custom_provider_identity(base_url)

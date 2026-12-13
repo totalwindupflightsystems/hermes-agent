@@ -2955,6 +2955,36 @@ def _should_clear_resume_pending_after_turn(agent_result: dict) -> bool:
     return agent_result.get("completed") is not False
 
 
+# The recoverable context-pressure classes: a turn that failed on context keeps its resume-pending
+# marker because its repair is a retry after compression, not a replay (the same exclusion
+# ``_close_durable_failed_turn`` applies when closing a failed turn's transcript tail).
+_RESUME_PARK_EXEMPT_FAILURE_REASONS = frozenset({"context_overflow"})
+
+
+def _turn_failed_permanently(agent_result: dict) -> bool:
+    """True when a finished, non-interrupted turn failed with a verdict the error classifier calls
+    PERMANENT. The verdict is the classifier's own, already stamped on the turn result as
+    ``failure_retryable = bool(classified.retryable)`` (the same key ``bot_loop_guard.settle_turn``
+    reads) — model-not-found 404s (#33a4e96e574) and 403 plan/permission refusals both settle there
+    as ``retryable=False``. No second notion of permanence is invented here.
+
+    Only an EXPLICIT ``False`` counts: a missing verdict (a failure that never reached the
+    classifier, e.g. a tool-level abort) keeps the old keep-marker behaviour, and a retryable
+    verdict (timeout, 429, 5xx) keeps it too — those resume as before, bounded by the freshness
+    window. An interrupted result is never permanent (it resumed as today via
+    ``recover_interrupted_turns``), and neither are the recoverable context-pressure classes.
+    """
+    if not isinstance(agent_result, dict) or agent_result.get("interrupted"):
+        return False
+    if not (agent_result.get("failed") or agent_result.get("error")):
+        return False
+    if agent_result.get("failure_retryable") is not False:
+        return False
+    if agent_result.get("compression_exhausted") or agent_result.get("compression_deferred"):
+        return False
+    return agent_result.get("failure_reason") not in _RESUME_PARK_EXEMPT_FAILURE_REASONS
+
+
 def _preserve_queued_followup_history_offset(
     current_result: dict, followup_result: dict) -> dict:
     """Carry the outer history offset through queued follow-up drains.

@@ -113,6 +113,7 @@ class GatewayTurnPersistenceMixin:
         from gateway.run import (
             _is_gateway_hidden_reasoning_incomplete_turn, _normalize_empty_agent_response,
             _sanitize_gateway_final_response, _should_clear_resume_pending_after_turn,
+            _turn_failed_permanently,
         )
         response = agent_result.get("final_response") or ""
         # Hidden-reasoning-only retry exhaustion: the loop's sentinel text doubles as final_response
@@ -174,6 +175,21 @@ class GatewayTurnPersistenceMixin:
                 await self.async_session_store.clear_resume_pending(session_key)
             except Exception as _e:
                 logger.debug("clear_resume_pending failed for %s: %s", session_key, _e, exc_info=True)
+        elif session_key and _turn_failed_permanently(agent_result):
+            # A turn that failed permanently (the classifier's own retryable=False verdict) must
+            # not replay on the next restart: the resumed input would re-enter the same dead route
+            # and fail identically, wake after wake. Interrupted turns still promote and resume via
+            # recover_interrupted_turns; retryable failures keep the marker as before.
+            try:
+                if await self.async_session_store.clear_resume_pending(session_key):
+                    logger.info(
+                        "Dropped resume-pending for %s: the turn ended in a permanent failure (%s); "
+                        "auto-resume will not replay it",
+                        session_key, agent_result.get("failure_reason") or "permanent",
+                    )
+            except Exception as _e:
+                logger.debug("clear_resume_pending after permanent failure failed for %s: %s",
+                             session_key, _e, exc_info=True)
 
         # Normalize empty responses: surface errors, partial failures, and work-without-text.
         # Fix for #18765.

@@ -171,6 +171,23 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
             # The route is gone with its endpoint and wire: on the default provider they would send
             # that provider's credentials to the stored URL.
             provider = base_url = api_mode = ""
+    # The catalogue can change under a persisted route (the provider's models renamed or removed
+    # between the turn that wrote it and this resume), and a nested ``gateway_runtime`` route wins
+    # whole — dispatching the dead pair would burn the wake on a guaranteed model-not-found. Judge
+    # the pair against the provider's DECLARED configuration model list only: a pure, cached-config
+    # read, no network, no meaningful latency. An invalid pair drops the whole route (model and
+    # provider), so the session resumes on the ambient model chain; a provider that declares no
+    # list leaves the pair untouched (unvalidated, not invalid).
+    if model and provider:
+        from hermes_cli.runtime_provider_custom import declared_provider_models
+        from persistence.gateway.routing import RESUME_PAIR_DECLARED_INVALID, declared_route_verdict
+        declared = declared_provider_models(provider, base_url or None, model or None)
+        if declared_route_verdict(provider, model, declared) == RESUME_PAIR_DECLARED_INVALID:
+            logger.warning(
+                "Dropping stale persisted session route %s/%s: the model is not in the provider's "
+                "declared models; the session resumes on the ambient model chain",
+                provider, model)
+            model = provider = base_url = api_mode = ""
     if model:
         # Same dict-shaped override live /model switches use, so a DB-restored session keeps custom endpoint
         # metadata across resume and rebuilds (/new). Raw api_key is never persisted/restored.

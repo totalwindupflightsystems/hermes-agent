@@ -95,6 +95,16 @@ def stored_session_route(session_meta, *, current_model, current_provider):
         if provider is None or not stored_provider:
             # An empty provider's saved wire came from turns that went to the wrong provider (#132648).
             api_mode = None
+    # Same declared-catalogue guard the session-resume machinery applies: a stored pair the
+    # provider's DECLARED configuration model list no longer names would dispatch into a guaranteed
+    # model-not-found on the next turn, so the stored route is dropped (None = keep the ambient
+    # model chain). A provider that declares no list leaves the pair untouched (unvalidated). Pure
+    # cached-config read: no network call on the resume path.
+    from hermes_cli.runtime_provider_custom import declared_provider_models
+    from persistence.gateway.routing import RESUME_PAIR_DECLARED_INVALID, declared_route_verdict
+    declared = declared_provider_models(provider or stored_provider, base_url, stored_model)
+    if declared_route_verdict(provider or stored_provider, stored_model, declared) == RESUME_PAIR_DECLARED_INVALID:
+        return None
     provider_changed = bool(provider) and provider != current_provider
     if stored_model == current_model and not provider_changed:
         return None

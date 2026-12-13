@@ -26,6 +26,9 @@ __all__ = [
     "END_REASON_SUPERSEDED_BY_REPAIR",
     "ORPHAN_ADOPTION_MAX_GAP_S",
     "PEER_RESET_END_REASONS",
+    "RESUME_PAIR_DECLARED_INVALID",
+    "RESUME_PAIR_DECLARED_UNVALIDATED",
+    "RESUME_PAIR_DECLARED_VALID",
     "TOPIC_SCHEMA_META_KEY",
     "GatewayRuntime",
     "NeverActivePrune",
@@ -35,6 +38,7 @@ __all__ = [
     "RoutingRepository",
     "TopicAlreadyLinked",
     "TopicBinding",
+    "declared_route_verdict",
     "gateway_runtime",
     "normalize_topic_profile_name",
     "resume_route",
@@ -54,6 +58,17 @@ ORPHAN_ADOPTION_MAX_GAP_S = 900.0
 
 #: Billing buckets that are not routable provider identities.
 BARE_BILLING_PROVIDERS: frozenset[str] = frozenset({"auto", "custom"})
+
+# Verdicts of :func:`declared_route_verdict` — whether a persisted (provider, model) pair can stand.
+#: The model is a member of the provider's declared model list: the route is proven good.
+RESUME_PAIR_DECLARED_VALID = "valid"
+#: The provider declares a model list and the model is NOT in it: the catalogue changed under the
+#: stored pair, and dispatching it would walk straight into a guaranteed model-not-found.
+RESUME_PAIR_DECLARED_INVALID = "invalid"
+#: The pair cannot be checked: empty provider/model, or the provider declares no model list. A
+#: list-less provider is not evidence of a dead pair (dynamic-catalogue providers such as minimax,
+#: commandcode or 9router serve models no config file enumerates), so the pair is kept as-is.
+RESUME_PAIR_DECLARED_UNVALIDATED = "unvalidated"
 
 #: The ``state_meta`` key ``prepare_topic_storage`` sets to ``"3"``.
 TOPIC_SCHEMA_META_KEY = "telegram_dm_topic_schema_version"
@@ -231,6 +246,35 @@ def resume_route(
     route = gateway_runtime(config, billing_provider=billing_provider if same else None,
                             billing_base_url=billing_base_url if same else None)
     return chosen, route
+
+
+def declared_route_verdict(
+    provider: Optional[str], model: Optional[str], declared: Optional[Iterable[str]]
+) -> str:
+    """Whether a persisted ``(provider, model)`` route may still be dispatched, judged ONLY against
+    the provider's declared model list in configuration — pure, in-process, no I/O, so the resume
+    path pays nothing for it (a caller may hand a cached live-catalogue snapshot as ``declared``;
+    nothing on the resume path does, and none may: refreshes run out of band, never inline).
+
+    ``declared`` is the provider's declared model list as passed by the caller (typically
+    ``hermes_cli.runtime_provider_custom.declared_provider_models``): ``None`` or empty reads as the
+    provider declaring no list, which is :data:`RESUME_PAIR_DECLARED_UNVALIDATED` — absence of a list
+    is never evidence of a dead pair, so list-less providers (and unknown provider keys) keep their
+    stored routes. An empty provider or model names no dispatchable pair and is likewise unvalidated.
+    Membership is exact-string against the declared list: the declared ids are what the provider's
+    own configuration says are dispatchable.
+    """
+    route_provider = str(provider or "").strip()
+    route_model = str(model or "").strip()
+    if not route_provider or not route_model:
+        return RESUME_PAIR_DECLARED_UNVALIDATED
+    entries = list(declared) if declared is not None else []
+    if not entries:
+        return RESUME_PAIR_DECLARED_UNVALIDATED
+    for declared_model in entries:
+        if isinstance(declared_model, str) and declared_model.strip() == route_model:
+            return RESUME_PAIR_DECLARED_VALID
+    return RESUME_PAIR_DECLARED_INVALID
 
 
 @runtime_checkable
