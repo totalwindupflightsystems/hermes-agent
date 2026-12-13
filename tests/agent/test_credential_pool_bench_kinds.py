@@ -138,6 +138,22 @@ def test_real_payload_gets_its_kind_and_bench(tmp_path, monkeypatch, label, kind
     assert _exhausted_until(benched) - now == pytest.approx(seconds, abs=15), label
 
 
+def test_long_reset_model_cooldown_survives_a_fresh_pool(tmp_path, monkeypatch):
+    """A new pool instance (a new session) must honor the persisted cooldown, not re-probe it."""
+    pool = _pool(tmp_path, monkeypatch, count=1)
+    token = pool.entries()[0].runtime_api_key
+    _bench(pool, _ProviderError(429, {"error": {"message": "Rate limit exceeded"}}, {"retry-after": "900"}), token)
+
+    fresh = load_pool("openrouter")
+    assert fresh.select(model="test/model") is None
+    assert fresh.select(model="other/model") is None
+
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: real_time() + 901)
+    reopened = load_pool("openrouter")
+    assert reopened.select(model="test/model") is not None
+
+
 def test_six_throttled_keys_return_while_a_spent_key_waits_for_its_reset(tmp_path, monkeypatch):
     """The pool from the issue: a burst throttles each key once and nothing names a reset; a
     seventh key's usage limit says when it resets. The burst must not drain the pool for an hour."""
