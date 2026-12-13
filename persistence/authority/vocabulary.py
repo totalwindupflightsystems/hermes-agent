@@ -11,6 +11,7 @@ from typing import Any
 __all__ = [
     "ADMISSION_QUEUE_MAX",
     "ADMITTED_REQUEST_CONFLICT",
+    "API_PRINCIPAL_ID",
     "CRON_PRINCIPAL_ID",
     "CRON_REQUEST_PREFIX",
     "LEGACY_CREATION_SOURCES",
@@ -35,6 +36,10 @@ STEERING = "steering"
 #: The scheduler's principal and the prefix of its request ids (``cron:<job>:<execution>``).
 CRON_PRINCIPAL_ID = "cron-owner"
 CRON_REQUEST_PREFIX = "cron:"
+
+#: The principal every API-delivered turn is admitted under (``session_api_turn``); its
+#: ``api_turn_v1`` envelope names the same delivery class in the payload.
+API_PRINCIPAL_ID = "api"
 
 #: Local surfaces whose unrouted rows are owner history the native resume adopts.
 LEGACY_LOCAL_SOURCES = frozenset({"cli", "tui", "gui", "desktop", "oneshot", "tool", "acp"})

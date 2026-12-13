@@ -1,11 +1,15 @@
-"""An ``unknown`` turn nobody is waiting on settles as interrupted (#134889 GW-10, #139532).
+"""An ``unknown`` turn nobody can acknowledge settles as interrupted (#134889 GW-10, #139532).
 
 A turn lost across an owner restart is fenced ``unknown`` and pauses its session's FIFO, because
 only the person who sent it knows whether to resend it. An automation delivery has no such person:
 a cron run (``CRON_PRINCIPAL_ID``), a process completion or heartbeat (``automation:<route>``,
 ``local_automation_v1``, a native envelope's ``automation`` block) or a webhook delivery
-(``webhook_delivery``) or a Kanban card attempt (``kanban_card_v1``, set by the dispatcher). Pausing on it stalls every message queued behind it until an operator
-notices (a Bot Chat sat ten hours behind one).
+(``webhook_delivery``) or a Kanban card attempt (``kanban_card_v1``, set by the dispatcher). An
+API-delivered turn (``API_PRINCIPAL_ID``, a top-level ``api_turn_v1`` envelope) has no such person
+either: its caller got the admission ack, so a retry is the client's call and nobody in a viewer
+can be asked to resend or ``/discard`` (a fleet client rarely comes back — each lost turn then
+paused its session's FIFO for good). Pausing on any of these stalls every message queued behind it
+until an operator notices (a Bot Chat sat ten hours behind one).
 
 Such a row settles through the same fenced resolution a person's Discard uses
 (``admissions.resolve_unknown``): terminal ``interrupted``, never requeued or replayed, with a
@@ -15,7 +19,7 @@ from __future__ import annotations
 
 import logging
 
-from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
+from persistence.authority.vocabulary import API_PRINCIPAL_ID, CRON_PRINCIPAL_ID
 
 logger = logging.getLogger(__name__)
 
@@ -34,9 +38,23 @@ def is_unattended(row) -> bool:
             or 'automation' in native or 'webhook_delivery' in native)
 
 
+def nobody_to_resend(row) -> bool:
+    """True when nobody can be asked to acknowledge a lost (``unknown``) turn, so it settles
+    ``interrupted`` instead of pausing its FIFO: an unattended automation delivery (``is_unattended``)
+    or an API-delivered turn. Deliberately wider than ``is_unattended``, which also answers
+    "is a person waiting?" for the plugin-turn wake and restart-notice copy — an API caller
+    waiting on its result is still a waiter there, but it can no more ``/discard`` a lost turn
+    than a webhook provider can."""
+    if is_unattended(row):
+        return True
+    principal = row.get('principal_id') or ''
+    payload = row.get('payload') or {}
+    return principal == API_PRINCIPAL_ID or 'api_turn_v1' in payload
+
+
 def _unattended_unknown(records):
     from gateway.session_authority import admission_row
-    return [row for row in map(admission_row, records) if row['status'] == 'unknown' and is_unattended(row)]
+    return [row for row in map(admission_row, records) if row['status'] == 'unknown' and nobody_to_resend(row)]
 
 
 def settle_recovered_unattended(store, epoch) -> int:
