@@ -583,9 +583,9 @@ def declared_provider_models(provider: Any, base_url: Any = None, model: Any = N
 
     The catalogue is the UNION of the declared lists of every entry that shares the route's
     endpoint URL, not just the resolved entry's own list: ``providers.<key>.models`` entries are
-    curated per-account subsets of one upstream API (deepseek-foreman and deepseek-payg both point
-    at api.deepseek.com; only payg lists ``deepseek-v4-flash``, which 900+ sessions served on
-    through the foreman account). Model-not-found is a property of the ENDPOINT's catalogue, not of
+    curated per-account subsets of one upstream API (two entries may share ``api.example.com``
+    while only one of them lists a given model). Model-not-found is a property of the ENDPOINT's
+    catalogue, not of
     the key, so what any same-URL entry declares, the endpoint declares. Configuration also declares
     exact routes outside any models list — ``model.fallback_providers`` hops and the default pick —
     and a pair the configuration itself dispatches is routable by definition.
